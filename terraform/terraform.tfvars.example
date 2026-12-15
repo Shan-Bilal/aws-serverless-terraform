@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars and adjust. terraform.tfvars is gitignored.
+aws_region   = "eu-central-1"
+project_name = "notes-api"
+environment  = "dev"
+
+# Optional: email address for CloudWatch alarm notifications.
+# alarm_email = "you@example.com"
