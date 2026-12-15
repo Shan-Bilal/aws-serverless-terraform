@@ -21,61 +21,8 @@ resource "aws_dynamodb_table" "notes" {
   }
 
   server_side_encryption {
-    enabled = true
-  }
-}
-
-# ---------------------------------------------------------------------------
-# Storage: S3 bucket for note attachments (private, encrypted, versioned)
-# ---------------------------------------------------------------------------
-
-resource "aws_s3_bucket" "attachments" {
-  bucket = "${local.name_prefix}-attachments"
-}
-
-resource "aws_s3_bucket_public_access_block" "attachments" {
-  bucket = aws_s3_bucket.attachments.id
-
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_versioning" "attachments" {
-  bucket = aws_s3_bucket.attachments.id
-
-  versioning_configuration {
-    status = "Enabled"
-  }
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "attachments" {
-  bucket = aws_s3_bucket.attachments.id
-
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
-  }
-}
-
-resource "aws_s3_bucket_lifecycle_configuration" "attachments" {
-  bucket = aws_s3_bucket.attachments.id
-
-  rule {
-    id     = "expire-old-versions"
-    status = "Enabled"
-
-    filter {}
-
-    noncurrent_version_expiration {
-      noncurrent_days = 30
-    }
-
-    abort_incomplete_multipart_upload {
-      days_after_initiation = 7
-    }
+    enabled     = true
+    kms_key_arn = aws_kms_key.notes.arn
   }
 }
 
@@ -92,24 +39,33 @@ data "archive_file" "lambda" {
 resource "aws_cloudwatch_log_group" "lambda" {
   name              = "/aws/lambda/${local.name_prefix}"
   retention_in_days = var.log_retention_days
+  kms_key_id        = aws_kms_key.notes.arn
 }
 
 resource "aws_lambda_function" "notes" {
-  function_name = local.name_prefix
-  description   = "Notes CRUD API backed by DynamoDB"
-  role          = aws_iam_role.lambda.arn
-  handler       = "handler.lambda_handler"
-  runtime       = "python3.12"
-  memory_size   = var.lambda_memory_mb
-  timeout       = var.lambda_timeout_seconds
+  #checkov:skip=CKV_AWS_117:Uses managed AWS endpoints only; no private dependency.
+  #checkov:skip=CKV_AWS_116:API Gateway invokes synchronously; Lambda DLQs would not capture these requests.
+  #checkov:skip=CKV_AWS_272:Demo packages locally reviewed source; production should use signed artifacts from a separate publishing pipeline.
+  function_name                  = local.name_prefix
+  description                    = "Notes CRUD API backed by DynamoDB"
+  role                           = aws_iam_role.lambda.arn
+  handler                        = "handler.lambda_handler"
+  runtime                        = "python3.12"
+  memory_size                    = var.lambda_memory_mb
+  timeout                        = var.lambda_timeout_seconds
+  kms_key_arn                    = aws_kms_key.notes.arn
+  reserved_concurrent_executions = 5
+
+  tracing_config {
+    mode = "Active"
+  }
 
   filename         = data.archive_file.lambda.output_path
   source_code_hash = data.archive_file.lambda.output_base64sha256
 
   environment {
     variables = {
-      TABLE_NAME  = aws_dynamodb_table.notes.name
-      BUCKET_NAME = aws_s3_bucket.attachments.bucket
+      TABLE_NAME = aws_dynamodb_table.notes.name
     }
   }
 
@@ -118,8 +74,7 @@ resource "aws_lambda_function" "notes" {
 
 # ---------------------------------------------------------------------------
 # IAM: least-privilege execution role
-# The function can only touch its own table, its own bucket (object level),
-# and its own log group. No wildcard resources.
+# Scope DynamoDB and logging permissions to this stack; X-Ray write APIs require wildcard resources.
 # ---------------------------------------------------------------------------
 
 data "aws_iam_policy_document" "lambda_assume_role" {
@@ -153,14 +108,10 @@ data "aws_iam_policy_document" "lambda" {
   }
 
   statement {
-    sid    = "S3AttachmentsObjects"
-    effect = "Allow"
-    actions = [
-      "s3:GetObject",
-      "s3:PutObject",
-      "s3:DeleteObject",
-    ]
-    resources = ["${aws_s3_bucket.attachments.arn}/*"]
+    sid       = "WriteXRayTelemetry"
+    effect    = "Allow"
+    actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+    resources = ["*"]
   }
 
   statement {
@@ -188,13 +139,6 @@ resource "aws_apigatewayv2_api" "notes" {
   name          = local.name_prefix
   description   = "Notes CRUD HTTP API"
   protocol_type = "HTTP"
-
-  cors_configuration {
-    allow_origins = ["*"]
-    allow_methods = ["GET", "POST", "DELETE", "OPTIONS"]
-    allow_headers = ["content-type"]
-    max_age       = 300
-  }
 }
 
 resource "aws_apigatewayv2_integration" "lambda" {
@@ -205,32 +149,37 @@ resource "aws_apigatewayv2_integration" "lambda" {
 }
 
 resource "aws_apigatewayv2_route" "list_notes" {
-  api_id    = aws_apigatewayv2_api.notes.id
-  route_key = "GET /notes"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  api_id             = aws_apigatewayv2_api.notes.id
+  route_key          = "GET /notes"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  authorization_type = "AWS_IAM"
 }
 
 resource "aws_apigatewayv2_route" "create_note" {
-  api_id    = aws_apigatewayv2_api.notes.id
-  route_key = "POST /notes"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  api_id             = aws_apigatewayv2_api.notes.id
+  route_key          = "POST /notes"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  authorization_type = "AWS_IAM"
 }
 
 resource "aws_apigatewayv2_route" "get_note" {
-  api_id    = aws_apigatewayv2_api.notes.id
-  route_key = "GET /notes/{id}"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  api_id             = aws_apigatewayv2_api.notes.id
+  route_key          = "GET /notes/{id}"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  authorization_type = "AWS_IAM"
 }
 
 resource "aws_apigatewayv2_route" "delete_note" {
-  api_id    = aws_apigatewayv2_api.notes.id
-  route_key = "DELETE /notes/{id}"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  api_id             = aws_apigatewayv2_api.notes.id
+  route_key          = "DELETE /notes/{id}"
+  target             = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+  authorization_type = "AWS_IAM"
 }
 
 resource "aws_cloudwatch_log_group" "api" {
   name              = "/aws/apigateway/${local.name_prefix}"
   retention_in_days = var.log_retention_days
+  kms_key_id        = aws_kms_key.notes.arn
 }
 
 resource "aws_apigatewayv2_stage" "default" {
@@ -271,8 +220,49 @@ resource "aws_lambda_permission" "api_gateway" {
 # ---------------------------------------------------------------------------
 
 resource "aws_sns_topic" "alarms" {
+  count             = var.alarm_email != "" ? 1 : 0
+  name              = "${local.name_prefix}-alarms"
+  kms_master_key_id = aws_kms_key.notes.arn
+}
+
+data "aws_iam_policy_document" "alarm_topic" {
   count = var.alarm_email != "" ? 1 : 0
-  name  = "${local.name_prefix}-alarms"
+
+  statement {
+    sid       = "AccountAdministration"
+    actions   = ["SNS:*"]
+    resources = [aws_sns_topic.alarms[0].arn]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "AllowStackAlarms"
+    actions   = ["SNS:Publish"]
+    resources = [aws_sns_topic.alarms[0].arn]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+    condition {
+      test     = "ArnLike"
+      variable = "aws:SourceArn"
+      values   = ["arn:${data.aws_partition.current.partition}:cloudwatch:${var.aws_region}:${data.aws_caller_identity.current.account_id}:alarm:${local.name_prefix}-*"]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "alarms" {
+  count  = var.alarm_email != "" ? 1 : 0
+  arn    = aws_sns_topic.alarms[0].arn
+  policy = data.aws_iam_policy_document.alarm_topic[0].json
 }
 
 resource "aws_sns_topic_subscription" "alarm_email" {
@@ -337,4 +327,62 @@ resource "aws_cloudwatch_metric_alarm" "lambda_throttles" {
   }
 
   alarm_actions = var.alarm_email != "" ? [aws_sns_topic.alarms[0].arn] : []
+}
+
+data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
+
+data "aws_iam_policy_document" "notes_key" {
+  #checkov:skip=CKV_AWS_109:This is a KMS key policy attached to one key; key administration is delegated only to this AWS account via IAM.
+  #checkov:skip=CKV_AWS_111:Key use is confined to this key and principals scoped by account or exact log-group encryption context.
+  #checkov:skip=CKV_AWS_356:Resource "*" in a KMS key policy means the single key to which the policy is attached.
+  statement {
+    sid       = "EnableAccountIAM"
+    actions   = ["kms:*"]
+    resources = ["*"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  statement {
+    sid       = "AllowScopedCloudWatchLogs"
+    actions   = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:DescribeKey"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["logs.${var.aws_region}.${data.aws_partition.current.dns_suffix}"]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "kms:EncryptionContext:aws:logs:arn"
+      values = [
+        "arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/${local.name_prefix}",
+        "arn:${data.aws_partition.current.partition}:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/apigateway/${local.name_prefix}",
+      ]
+    }
+  }
+
+  statement {
+    sid       = "AllowCloudWatchAlarmEncryption"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_kms_key" "notes" {
+  description             = "Encrypts Notes API storage, environment, logs and alarms"
+  enable_key_rotation     = true
+  deletion_window_in_days = 30
+  policy                  = data.aws_iam_policy_document.notes_key.json
 }

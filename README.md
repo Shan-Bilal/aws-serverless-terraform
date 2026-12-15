@@ -1,10 +1,9 @@
 # AWS Serverless Notes API with Terraform
 
 A small serverless REST API on AWS, defined entirely with Terraform:
-API Gateway (HTTP API) → Lambda (Python 3.12) → DynamoDB, with a private
-S3 bucket for attachments, least-privilege IAM, CloudWatch logs and alarms.
+API Gateway (HTTP API) → Lambda (Python 3.12) → DynamoDB, with IAM-authenticated routes, CloudWatch logs and alarms.
 
-**Status: Not deployed.** On the latest CI run reviewed, Terraform validation and Lambda unit tests passed. Checkov is enforced and reports unresolved findings, including missing API authentication. CI uses no AWS credentials and does not deploy the stack.
+**Status: Not deployed.** CI validates Terraform, tests the handler and enforces Checkov without AWS credentials or deploying the stack.
 
 ## Architecture
 
@@ -13,7 +12,6 @@ flowchart LR
   C[Client] -->|HTTPS| API[API Gateway HTTP API]
   API -->|AWS_PROXY, payload 2.0| L[Lambda: notes CRUD<br/>Python 3.12]
   L -->|Get/Put/Delete/Scan| D[(DynamoDB<br/>pay-per-request, PITR)]
-  L -.->|object access, future uploads| S[(S3 attachments<br/>private, versioned)]
   API --> CW[CloudWatch logs<br/>+ access logs]
   L --> CW
   CW --> A[Alarms: Lambda errors,<br/>throttles, API 5xx]
@@ -29,26 +27,19 @@ flowchart LR
 | GET    | `/notes/{id}` | Get one note     |
 | DELETE | `/notes/{id}` | Delete a note    |
 
+Callers need AWS credentials and an IAM policy granting `execute-api:Invoke` on the intended routes. With temporary AWS credentials exported locally, sign the request with SigV4:
+
 ```bash
 API_URL=$(terraform -chdir=terraform output -raw api_url)
-
-curl -X POST "$API_URL/notes" \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"First note","body":"Hello from Lambda"}'
-
-curl "$API_URL/notes"
+curl --aws-sigv4 "aws:amz:${AWS_REGION:-eu-central-1}:execute-api" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -H "x-amz-security-token: $AWS_SESSION_TOKEN" "$API_URL/notes"
 ```
 
 ## What this project shows
 
 - **Infrastructure as Code** — all resources in Terraform (`terraform/`),
   variables with validation, outputs, provider/version pinning, default tags.
-- **Least-privilege IAM** — the Lambda role can only access its own
-  DynamoDB table, objects in its own S3 bucket, and its own log group.
-  No wildcard resources, no managed `*FullAccess` policies.
-- **Security defaults** — S3 public access fully blocked, bucket versioning
-  + encryption + lifecycle rules, DynamoDB point-in-time recovery and
-  encryption, API throttling, structured access logs.
+- **Scoped IAM** — the Lambda role accesses its own DynamoDB table and log group. X-Ray telemetry actions require wildcard resource scope.
+- **Security defaults** — IAM authorization on all routes, a rotating customer-managed KMS key, one-year log retention and reserved Lambda concurrency.
 - **Observability** — CloudWatch log groups with retention, alarms for
   Lambda errors/throttles and API 5xx, optional SNS email notifications.
 - **CI without cloud credentials** — `terraform fmt`/`validate`
@@ -94,13 +85,7 @@ python -m pytest tests/ -q
 
 ## Deploy
 
-> **Cost note:** this stack is designed to sit inside/near the AWS Free
-> Tier for light demo traffic — Lambda, API Gateway HTTP APIs and DynamoDB
-> on-demand all bill per request, and S3/CloudWatch usage here is minimal.
-> It is not guaranteed free: requests, log storage and S3 objects beyond
-> free-tier limits are billed, and charges depend on your account and
-> usage. Check current AWS pricing, set a billing alarm, and destroy the
-> stack when you are done (below).
+> **Cost note:** KMS, CloudWatch, X-Ray, API Gateway, Lambda, and DynamoDB can incur charges. Set a budget and destroy the stack after the demo.
 
 ```bash
 cd terraform
@@ -120,18 +105,10 @@ cd terraform
 terraform destroy
 ```
 
-Note: if the attachments bucket contains objects/versions, empty it first
-or `destroy` will fail on the bucket.
+Previously deployed copies: review the plan before applying this patch. It removes the formerly unused attachments bucket; preserve existing objects before applying.
 
 ## Security decisions and trade-offs
 
-- **No authentication yet.** The API is public, which is fine for a demo
-  but not for real data. Next step: a JWT authorizer (e.g. Amazon Cognito)
-  on the routes.
-- **CORS allows any origin** (`*`) for easy demo use; restrict it to your
-  frontend's origin in production.
-- **DynamoDB `Scan`** is used for listing notes — acceptable at demo scale,
-  would become a `Query` with a proper key design / GSI at real scale.
-- **Checkov is enforced in CI.** Unresolved findings fail the scan job. Add API authentication before exposing this demo to real users or data.
-- **S3 attachments** are provisioned and IAM-scoped, but the handler does
-  not write to S3 yet — presigned upload URLs are the planned next feature.
+- API Gateway uses AWS IAM authorization on every route; callers sign with SigV4. This demo does not implement per-user notes or browser CORS.
+- Checkov remains enforced. Scoped Lambda exceptions cover VPC placement (no private dependencies), DLQ (synchronous invocation), and signing (locally packaged demo; use a signed release pipeline in production). The KMS scanner exceptions are limited to this one key policy: its resource wildcard refers to the key it is attached to, not all keys.
+- DynamoDB listing uses a table `Scan`; redesign the keys around `Query` for larger workloads.

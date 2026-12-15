@@ -12,8 +12,3 @@ output "dynamodb_table_name" {
   description = "Name of the DynamoDB table."
   value       = aws_dynamodb_table.notes.name
 }
-
-output "attachments_bucket_name" {
-  description = "Name of the private S3 bucket for note attachments."
-  value       = aws_s3_bucket.attachments.bucket
-}
