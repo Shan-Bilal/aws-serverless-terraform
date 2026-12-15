@@ -4,11 +4,7 @@ A small serverless REST API on AWS, defined entirely with Terraform:
 API Gateway (HTTP API) → Lambda (Python 3.12) → DynamoDB, with a private
 S3 bucket for attachments, least-privilege IAM, CloudWatch logs and alarms.
 
-**Status: CI-validated, not currently deployed.** GitHub Actions checks
-Terraform formatting/validation, runs a Checkov IaC scan and the Lambda unit
-tests on every push — no AWS credentials are used in CI and nothing is
-applied automatically. Deploying it yourself takes one `terraform apply`
-(see below).
+**Status: Not deployed.** On the latest CI run reviewed, Terraform validation and Lambda unit tests passed. Checkov is enforced and reports unresolved findings, including missing API authentication. CI uses no AWS credentials and does not deploy the stack.
 
 ## Architecture
 
@@ -136,7 +132,6 @@ or `destroy` will fail on the bucket.
   frontend's origin in production.
 - **DynamoDB `Scan`** is used for listing notes — acceptable at demo scale,
   would become a `Query` with a proper key design / GSI at real scale.
-- **Checkov runs in soft-fail mode** in CI so findings are visible without
-  blocking the demo pipeline; set `soft_fail: false` to enforce.
+- **Checkov is enforced in CI.** Unresolved findings fail the scan job. Add API authentication before exposing this demo to real users or data.
 - **S3 attachments** are provisioned and IAM-scoped, but the handler does
   not write to S3 yet — presigned upload URLs are the planned next feature.
