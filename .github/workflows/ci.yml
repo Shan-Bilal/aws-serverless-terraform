@@ -45,10 +45,9 @@ jobs:
         with:
           directory: terraform
           framework: terraform
-          # Findings are reported in the log. Soft-fail keeps the demo
-          # pipeline green while still surfacing issues to review; flip
-          # to false to enforce.
-          soft_fail: true
+          # Hardened: hard fail. Fix findings, or skip a check only
+          # with a documented reason in .checkov.yaml / inline comment.
+          soft_fail: false
 
   python:
     name: Lambda unit tests
@@ -66,3 +65,16 @@ jobs:
 
       - name: Run tests
         run: python -m pytest tests/ -q
+
+  gitleaks:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

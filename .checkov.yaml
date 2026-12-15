@@ -1,0 +1,5 @@
+# Documented Checkov exceptions only. Add a check ID here ONLY with a
+# reason comment, e.g.:
+# skip-check:
+#   - CKV_AWS_xxx # reason: demo-only, cost trade-off, reviewed YYYY-MM-DD
+skip-check: []
